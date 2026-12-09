@@ -69,9 +69,52 @@ mdpubs open <id|file> [--json]
 mdpubs delete <id|file> [--json]
 mdpubs sign status <id|file> [--json]
 mdpubs sign clear <id|file> (--slot N | --all) --reason "…" [--json]
+mdpubs comments <id|file> [--all] [--json]
+mdpubs reply <id|file> <commentId> "text" [--json]
+mdpubs resolve <id|file> <commentId> [--reopen] [--json]
+mdpubs webhooks [list] | add <url> [--events a,b] [--tag t] | rm <hookId> | ping <hookId> [--company slug]
 mdpubs whoami [--json]
 mdpubs login --api-key <key> [--api-url <url>]
 ```
+
+### comments, reply, resolve
+
+```bash
+mdpubs comments abc123
+# [Zk2…] under "Scope of work" on "Payment is due within fourteen days…"
+#   Maya Lin, 2026-12-09 10:48, v3: Is thirty days possible?
+mdpubs reply abc123 Zk2… "Yes, thirty works."
+mdpubs resolve abc123 Zk2…
+```
+
+Open threads only; `--all` adds resolved ones. Your key also sees comments
+left through an embed in another app, with the reader's id there in brackets.
+Resolving needs the note's author or a company owner/admin.
+
+### webhooks
+
+```bash
+mdpubs webhooks add https://example.com/hook --events comment.created,comment.replied --tag client-x
+# Added wh_… → https://example.com/hook
+# Secret (shown once; check x-mdpubs-signature with it): whsec_…
+```
+
+Events: `comment.created`, `comment.replied`, `comment.edited`,
+`comment.resolved`, `comment.reopened`, `comment.deleted`, `note.updated`,
+`sign.completed`. None means all. `--tag` limits the hook to notes with that tag.
+
+Without `--company` a hook is yours and hears your notes that aren't filed under
+a company. With `--company <slug>` it belongs to that company and hears every
+note filed under it, whoever published it. Company owners and admins can also
+manage these on the company's page in mdpubs; a key limited to one company can
+only manage that company's hooks.
+
+The body is `{id, event, at, note: {id, title, version, tags, url}, data}`; for
+comment events `data.comment` has `body`, `author`, `viewerId`, `quote`,
+`heading`, `threadId`, `noteVersion` and `byOwner` (skip those if you answer
+comments, or you'll answer yourself). Check `x-mdpubs-signature:
+t=<unix>,v1=<hex>`: HMAC-SHA256 of `"<t>.<raw body>"` with the secret. One try
+per event, no retries; `mdpubs webhooks` shows each hook's last status.
 
 ### sign
 

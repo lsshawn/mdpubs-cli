@@ -187,3 +187,92 @@ export async function clearSignatures(
 	if (!res.ok) throw await asError(res)
 	return (await res.json()) as {voided: number; state: SignState}
 }
+
+export interface Comment {
+	id: string
+	parentId: string | null
+	anchor: {text?: string; quote?: string; heading?: string} | null
+	body: string
+	authorName: string
+	byOwner: boolean
+	authorEmail?: string | null
+	viewerId?: string | null
+	noteVersion: number | null
+	resolvedAt: number | null
+	createdAt: number
+}
+
+async function call<T>(cfg: CliConfig, path: string, init: RequestInit = {}): Promise<T> {
+	const res = await fetch(`${cfg.apiUrl}${path}`, {
+		...init,
+		headers: {...authHeaders(cfg), 'content-type': 'application/json', ...(init.headers ?? {})},
+	})
+	if (!res.ok) throw await asError(res)
+	return (await res.json()) as T
+}
+
+/** Every comment on a note. With your key you also see comments made through an embed. */
+export async function listComments(
+	cfg: CliConfig,
+	id: string,
+): Promise<{enabled: boolean; comments: Comment[]}> {
+	return call(cfg, `/notes/${id}/comments`)
+}
+
+export async function replyToComment(
+	cfg: CliConfig,
+	id: string,
+	commentId: string,
+	body: string,
+): Promise<Comment> {
+	return call(cfg, `/notes/${id}/comments`, {
+		method: 'POST',
+		body: JSON.stringify({body, parentId: commentId}),
+	})
+}
+
+export async function resolveComment(
+	cfg: CliConfig,
+	id: string,
+	commentId: string,
+	resolved: boolean,
+): Promise<void> {
+	await call(cfg, `/notes/${id}/comments/${commentId}`, {
+		method: 'PATCH',
+		body: JSON.stringify({resolved}),
+	})
+}
+
+export interface Webhook {
+	id: string
+	url: string
+	events: string[]
+	tag: string | null
+	lastStatus: number | null
+	lastError: string | null
+	lastAt: number | null
+	secret?: string
+}
+
+/** Your personal hooks, or a company's (by its slug) when `company` is given. */
+const hooksPath = (company?: string) =>
+	company ? `/orgs/${encodeURIComponent(company)}/webhooks` : '/webhooks'
+
+export const listWebhooks = (cfg: CliConfig, company?: string) =>
+	call<{webhooks: Webhook[]; events: string[]}>(cfg, hooksPath(company))
+
+export const addWebhook = (
+	cfg: CliConfig,
+	args: {url: string; events?: string[]; tag?: string},
+	company?: string,
+) => call<Webhook>(cfg, hooksPath(company), {method: 'POST', body: JSON.stringify(args)})
+
+export const removeWebhook = (cfg: CliConfig, hookId: string, company?: string) =>
+	call<{ok: true}>(cfg, `${hooksPath(company)}/${hookId}`, {method: 'DELETE'})
+
+export const pingWebhook = (cfg: CliConfig, hookId: string, company?: string) =>
+	call<{ok: boolean; status: number | null; error: string | null}>(
+		cfg,
+		`${hooksPath(company)}/${hookId}/ping`,
+		{method: 'POST'},
+	)

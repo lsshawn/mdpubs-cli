@@ -13,6 +13,10 @@
  *   mdpubs open <id|file>
  *   mdpubs delete <id|file> [--json]
  *   mdpubs sign status|clear <id|file>
+ *   mdpubs comments <id|file> [--all]
+ *   mdpubs reply <id|file> <commentId> "text"
+ *   mdpubs resolve <id|file> <commentId> [--reopen]
+ *   mdpubs webhooks [list|add <url>|rm <id>|ping <id>] [--company slug]
  *   mdpubs whoami [--json]
  *   mdpubs login [--api-key K] [--api-url U]
  */
@@ -44,7 +48,15 @@ import {
 	deleteNote,
 	getSignState,
 	clearSignatures,
+	listComments,
+	replyToComment,
+	resolveComment,
+	listWebhooks,
+	addWebhook,
+	removeWebhook,
+	pingWebhook,
 	ApiError,
+	type Comment,
 	type NoteResponse,
 	type SignState,
 } from './api'
@@ -60,6 +72,10 @@ interface Flags {
 	slot?: number
 	all?: boolean
 	reason?: string
+	reopen?: boolean
+	events?: string[]
+	tag?: string
+	company?: string
 	_: string[]
 }
 
@@ -81,6 +97,10 @@ function parseArgs(argv: string[]): Flags {
 			f.slot = n
 		} else if (a === '--all') f.all = true
 		else if (a === '--reason') f.reason = argv[++i]
+		else if (a === '--reopen') f.reopen = true
+		else if (a === '--events') f.events = (argv[++i] || '').split(',').map((s) => s.trim()).filter(Boolean)
+		else if (a === '--tag') f.tag = argv[++i]
+		else if (a === '--company') f.company = argv[++i]
 		else if (a.startsWith('--')) fail(`Unknown flag: ${a}`)
 		else f._.push(a)
 	}
@@ -317,6 +337,137 @@ async function cmdSign(flags: Flags): Promise<void> {
 	}
 }
 
+const when = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
+
+function commentLine(c: Comment): string {
+	const who = `${c.authorName}${c.byOwner ? ' (owner)' : ''}${c.viewerId ? ` [${c.viewerId}]` : ''}`
+	return `${who}, ${when(c.createdAt)}${c.noteVersion ? `, v${c.noteVersion}` : ''}: ${c.body}`
+}
+
+/** `mdpubs comments <id|file> [--all]`: open threads, the passage each is on, replies indented. */
+async function cmdComments(flags: Flags): Promise<void> {
+	const arg = flags._[0]
+	if (!arg) fail('Usage: mdpubs comments <id|file> [--all]')
+	let cfg = await resolveConfig({apiKey: flags.apiKey, apiUrl: flags.apiUrl})
+	cfg = await ensureAuthOrFail(cfg, flags)
+	const id = await resolveId(flags, arg)
+	try {
+		const state = await listComments(cfg, id)
+		const roots = state.comments.filter((c) => !c.parentId && (flags.all || !c.resolvedAt))
+		if (flags.json) {
+			const keep = new Set(roots.map((r) => r.id))
+			return out(flags, '', {
+				id,
+				threads: roots.map((r) => ({
+					...r,
+					replies: state.comments.filter((c) => c.parentId === r.id),
+				})),
+				count: keep.size,
+			})
+		}
+		if (!state.enabled) return out(flags, `Comments are off for ${id}.`, {})
+		if (!roots.length) return out(flags, flags.all ? 'No comments.' : 'No open comments.', {})
+		const blocks = roots.map((r) => {
+			const passage = r.anchor?.quote || r.anchor?.text
+			const where = [r.anchor?.heading && `under "${r.anchor.heading}"`, passage && `on "${passage.slice(0, 120)}"`]
+				.filter(Boolean)
+				.join(' ')
+			return [
+				`[${r.id}]${r.resolvedAt ? ' RESOLVED' : ''} ${where}`,
+				`  ${commentLine(r)}`,
+				...state.comments.filter((c) => c.parentId === r.id).map((c) => `    ↳ [${c.id}] ${commentLine(c)}`),
+			].join('\n')
+		})
+		out(flags, blocks.join('\n\n'), {})
+	} catch (e) {
+		handleApiError(e)
+	}
+}
+
+/** `mdpubs reply <id|file> <commentId> "text"`: reply in that comment's thread, as you. */
+async function cmdReply(flags: Flags): Promise<void> {
+	const [arg, commentId, ...words] = flags._
+	const body = words.join(' ').trim()
+	if (!arg || !commentId || !body) fail('Usage: mdpubs reply <id|file> <commentId> "text"')
+	let cfg = await resolveConfig({apiKey: flags.apiKey, apiUrl: flags.apiUrl})
+	cfg = await ensureAuthOrFail(cfg, flags)
+	const id = await resolveId(flags, arg)
+	try {
+		const c = await replyToComment(cfg, id, commentId, body)
+		out(flags, `Replied on ${id} (reply ${c.id}).`, {id, reply: c.id, threadId: c.parentId})
+	} catch (e) {
+		handleApiError(e)
+	}
+}
+
+/** `mdpubs resolve <id|file> <commentId> [--reopen]`. Needs the note's author or a company owner/admin. */
+async function cmdResolve(flags: Flags): Promise<void> {
+	const [arg, commentId] = flags._
+	if (!arg || !commentId) fail('Usage: mdpubs resolve <id|file> <commentId> [--reopen]')
+	let cfg = await resolveConfig({apiKey: flags.apiKey, apiUrl: flags.apiUrl})
+	cfg = await ensureAuthOrFail(cfg, flags)
+	const id = await resolveId(flags, arg)
+	try {
+		await resolveComment(cfg, id, commentId, !flags.reopen)
+		out(flags, flags.reopen ? 'Thread reopened.' : 'Thread resolved.', {
+			id,
+			commentId,
+			resolved: !flags.reopen,
+		})
+	} catch (e) {
+		handleApiError(e)
+	}
+}
+
+/**
+ * `mdpubs webhooks [list] | add <url> [--events a,b] [--tag t] | rm <hookId> | ping <hookId>`.
+ * Personal hooks by default; `--company <slug>` for a company's, which hear every
+ * note filed under it. A key limited to one company needs --company.
+ */
+async function cmdWebhooks(flags: Flags): Promise<void> {
+	const [sub = 'list', arg] = flags._
+	let cfg = await resolveConfig({apiKey: flags.apiKey, apiUrl: flags.apiUrl})
+	cfg = await ensureAuthOrFail(cfg, flags)
+	try {
+		if (sub === 'list') {
+			const {webhooks, events} = await listWebhooks(cfg, flags.company)
+			if (flags.json) return out(flags, '', {webhooks, events})
+			if (!webhooks.length) return out(flags, `No webhooks. Events: ${events.join(', ')}`, {})
+			const lines = webhooks.map((h) => {
+				const last = h.lastAt
+					? `last ${when(h.lastAt)} → ${h.lastStatus ?? 'no answer'}${h.lastError ? ` (${h.lastError.slice(0, 80)})` : ''}`
+					: 'not called yet'
+				return `${h.id}  ${h.url}\n  events: ${h.events.includes('*') ? 'all' : h.events.join(', ')}${h.tag ? `  tag: ${h.tag}` : ''}\n  ${last}`
+			})
+			return out(flags, lines.join('\n'), {})
+		}
+		if (sub === 'add') {
+			if (!arg) fail('Usage: mdpubs webhooks add <url> [--events comment.created,…] [--tag t]')
+			const h = await addWebhook(cfg, {url: arg, events: flags.events, tag: flags.tag}, flags.company)
+			return out(
+				flags,
+				`Added ${h.id} → ${h.url}\nSecret (shown once; check x-mdpubs-signature with it): ${h.secret}`,
+				h as unknown as Record<string, unknown>,
+			)
+		}
+		if (sub === 'rm' || sub === 'delete') {
+			if (!arg) fail('Usage: mdpubs webhooks rm <hookId>')
+			await removeWebhook(cfg, arg, flags.company)
+			return out(flags, `Removed ${arg}`, {id: arg, action: 'removed'})
+		}
+		if (sub === 'ping') {
+			if (!arg) fail('Usage: mdpubs webhooks ping <hookId>')
+			const r = await pingWebhook(cfg, arg, flags.company)
+			if (flags.json) return out(flags, '', r)
+			if (!r.ok) fail(`Ping failed: ${r.status ?? ''} ${r.error ?? ''}`.trim())
+			return out(flags, `Ping answered ${r.status}.`, {})
+		}
+		fail(`Unknown webhooks command: ${sub}`)
+	} catch (e) {
+		handleApiError(e)
+	}
+}
+
 async function cmdWhoami(flags: Flags): Promise<void> {
 	const cfg = await resolveConfig({apiKey: flags.apiKey, apiUrl: flags.apiUrl})
 	if (!cfg.apiKey) fail('No API key configured.')
@@ -399,6 +550,12 @@ Usage:
   mdpubs delete <id|file> [--json]
   mdpubs sign status <id|file> [--json]
   mdpubs sign clear <id|file> (--slot N | --all) --reason "…" [--json]
+  mdpubs comments <id|file> [--all] [--json]
+  mdpubs reply <id|file> <commentId> "text" [--json]
+  mdpubs resolve <id|file> <commentId> [--reopen] [--json]
+  mdpubs webhooks [list] [--company slug] [--json]
+  mdpubs webhooks add <url> [--events a,b] [--tag t] [--company slug]
+  mdpubs webhooks rm|ping <hookId> [--company slug]
   mdpubs whoami [--json]
   mdpubs login [--api-key <key>] [--api-url <url>] [--no-open]
   mdpubs logout
@@ -439,7 +596,21 @@ and so does its signer list, order and fields.
 \`mdpubs sign status\` shows who has signed and whose turn it is. \`mdpubs sign
 clear\` voids a signature so the slot can be signed again, e.g. someone signed
 in the wrong box. --slot N clears one (the doc stays locked); --all clears every
-signature and unlocks the doc. Needs the note's author or an org owner/admin.`
+signature and unlocks the doc. Needs the note's author or an org owner/admin.
+
+\`mdpubs comments\` lists open comment threads with the passage each is on
+(--all adds resolved ones). Your key also sees comments readers left through an
+embed in another app, and shows who they are there ([viewer id]). \`reply\` and
+\`resolve\` answer and close a thread.
+
+\`mdpubs webhooks add <url>\` makes mdpubs POST to that address when someone
+comments, replies, resolves, updates a note or finishes signing. Events:
+comment.created, comment.replied, comment.edited, comment.resolved,
+comment.reopened, comment.deleted, note.updated, sign.completed (none = all).
+--tag limits it to notes with that tag. --company <slug> manages a company's
+hooks instead of yours: they hear every note filed under that company, whoever
+published it (owners/admins, or a key limited to that company). Every call carries x-mdpubs-signature
+(t=<unix>,v1=HMAC-SHA256 of "<t>.<body>" with the secret shown when you add it).`
 
 async function main(): Promise<void> {
 	const [, , cmd, ...rest] = process.argv
@@ -457,6 +628,15 @@ async function main(): Promise<void> {
 			return cmdDelete(flags)
 		case 'sign':
 			return cmdSign(flags)
+		case 'comments':
+			return cmdComments(flags)
+		case 'reply':
+			return cmdReply(flags)
+		case 'resolve':
+			return cmdResolve(flags)
+		case 'webhooks':
+		case 'webhook':
+			return cmdWebhooks(flags)
 		case 'whoami':
 			return cmdWhoami(flags)
 		case 'login':
